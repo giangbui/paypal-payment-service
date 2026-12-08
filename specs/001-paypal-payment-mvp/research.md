@@ -91,12 +91,34 @@ checked against the Sandbox in a manual run before release (Constitution VI, Tie
     exactly one `status_change` audit entry (INV-007). Nothing else writes `payments.status`.
   - Concurrency uses pessimistic row locks (`SELECT … FOR UPDATE`) at READ COMMITTED. Locks
     are always taken in a fixed order, `orders` row first and then `payments` row, to avoid
-    deadlocks.
+    deadlocks. The rule covers **every** transaction that changes a payment: initiate T2,
+    capture T1 and T2, return and cancel checks, webhooks and recovery T2. Each one first reads
+    the payment without a lock to find `order_id`, then locks the order, then the payment, and
+    only then writes. "Writes" includes inserting a row with an FK to the payment
+    (`webhook_events`, `audit_entries`, `review_flags`), because that insert takes a
+    `FOR KEY SHARE` lock on the payment row. A single repository helper,
+    `lock_order_then_payment()`, is the only way to take these locks. The recovery claim
+    (`FOR UPDATE SKIP LOCKED` on payments, then a timestamp update) is the only exception. It
+    never waits and touches no other row, so it cannot join a lock cycle.
+  - The fixed order was proven on PostgreSQL 16 (pstack interrogate, 2026-12-08, finding V3).
+    A capture T2, a webhook and a recovery T2 racing on one payment deadlocked in 12 of 12 runs
+    when the webhook and recovery locked the payment first. With the order lock first there
+    were 0 deadlocks in 12 runs, and every run ended with one `completed` transition and one
+    audit entry.
   - Database constraints back up the application logic:
     - a partial unique index for at most one active attempt per order (FR-006);
     - a partial unique index for at most one `completed` payment per order (INV-001);
     - unique `paypal_order_id`, `paypal_capture_id` and request IDs;
-    - CHECK constraints on the status and currency values.
+    - CHECK constraints on the status and currency values, and per-status CHECKs whose terms
+      are all `IS NOT NULL`-guarded (a CHECK that evaluates to NULL passes);
+    - composite FKs that tie `payments.amount` to the order total (INV-002) and
+      `orders.paid_payment_id` to a payment of the same order (INV-006);
+    - a deferred constraint trigger that pairs "order paid" with "its payment completed"
+      (INV-006).
+
+    The full list is in data-model.md. The original constraints let nine invariant-breaking
+    states through (finding V2). The revised schema rejects all nine and still accepts the
+    normal flow.
 - **Rationale**: Pessimistic locks give the "first to commit wins, later operations re-evaluate"
   behavior of FR-024 directly. With optimistic versioning, the loser would have to retry and
   re-read anyway. The database constraints make INV-001 and FR-006 hold even if the
@@ -116,16 +138,44 @@ checked against the Sandbox in a manual run before release (Constitution VI, Tie
   - T1 inserts the record with `INSERT … ON CONFLICT (key) DO NOTHING`, then reads it back:
     - different operation or target → `422 idempotency_key_conflict` (FR-022);
     - `completed` → replay the stored status and body (FR-021);
-    - `in_progress` → `409 request_in_progress` with `Retry-After: 2` (FR-023), unless the
-      linked payment has since reached a final status. In that case the record is completed
-      lazily from the payment and the outcome is replayed.
+    - `in_progress` → the rules below for the operation.
+  - **Capture** keys: `in_progress` → `409 request_in_progress` with `Retry-After: 2` (FR-023),
+    unless the linked payment has since reached a final status. In that case the record is
+    completed lazily from the payment and the outcome is replayed. The capture T2 completes the
+    record with the response it returns.
+  - **Initiate** keys complete only when the attempt has a result the customer can use: the
+    payment has `paypal_order_id` (so the approval link is known) or a final status. The stored
+    body is rendered from the payment at that moment, so it always contains the approval link,
+    and later replays are byte-for-byte identical. For an `in_progress` initiate key, under the
+    order lock:
+    1. the payment has `paypal_order_id` or is final → complete the key now and replay. This
+       covers a reference recorded by a lost-response retry or by recovery (FR-048);
+    2. otherwise, if `payments.create_lease_expires_at` is in the future, another request is
+       calling PayPal → `409 request_in_progress` with `Retry-After: 2` (FR-023);
+    3. otherwise take the lease (`now() + 90 s`, longer than one `create_order` with all
+       retries) and re-send `create_order` with the **same** `paypal_create_request_id`
+       (FR-025, FR-048). PayPal returns the existing order or creates it once. T2 stores the
+       reference, clears the lease and completes the key.
+  - T1 of a new attempt sets the lease too, so a retry that arrives while the first call is in
+    flight gets 409. When `create_order` fails transiently (`PayPalUnavailable`), the lease is
+    cleared and the customer gets a retryable `503 provider_unavailable`. That answer is **not**
+    stored, so the next retry re-drives the call. A non-transient rejection moves the attempt to
+    `failed` and completes the key with that outcome.
   - Initiating with a new key for an order that already has an active attempt locks the order,
-    finds the attempt, and stores the new key as `completed` pointing at it (FR-049).
+    finds the attempt, and binds the new key to it as `in_progress`. It then follows the
+    initiate rules above, so it returns the attempt with its approval link as soon as the link
+    is known, and never stores a body without it (FR-049).
   - Records are kept for at least 24 hours, and for as long as the linked payment is not final.
     A daily cleanup in the worker deletes expired records (FR-026).
 - **Rationale**: The unique key gives exactly one winner among concurrent duplicates. Replaying
   the stored response makes repeats byte-for-byte identical. The lazy completion step repairs
-  keys left `in_progress` by a crash.
+  capture keys left `in_progress` by a crash. For initiate, completing the key only when the
+  approval link is known is what makes FR-048 hold ("returns the original approval link once
+  known"). The first design completed initiate keys only at a final status. A customer whose
+  create response was lost then got `409` until the attempt expired, and an FR-049 key stored
+  `approval_url: null` forever (finding V1, shown by rule-model runs). The lease on the payment
+  row, not on the key, keeps "exactly one caller of `create_order`" (FR-023) across the same
+  key, new keys and recovery.
 - **Alternatives considered**: An in-memory or Redis lock store. This adds infrastructure and
   loses state on restart. PostgreSQL is already the source of truth.
 
@@ -217,14 +267,15 @@ checked against the Sandbox in a manual run before release (Constitution VI, Tie
 
     | Selection | Action |
     |---|---|
-    | `awaiting_approval`, no `paypal_order_id`, older than 10 min | Replay `create_order` with the **same** `PayPal-Request-Id` (within PayPal's 6 h key retention). The response is PayPal's existing order if one was created; record its reference. A non-transient error leads to `failed` (FR-048). |
+    | `awaiting_approval`, no `paypal_order_id`, older than 10 min, `create_lease_expires_at` not in the future | Take the create lease, then replay `create_order` with the **same** `PayPal-Request-Id` (within PayPal's 6 h key retention). The response is PayPal's existing order if one was created; record its reference. The customer's next retry then completes its idempotency key with the approval link (R6). A non-transient error leads to `failed` (FR-048). |
     | `awaiting_approval`, past the approval window | `get_order`. Not approved and not captured → `expired`. Captured → `requires_review` (FR-044). |
     | `approved`, inside the window | `get_order`. Any capture found → `requires_review` (FR-034, FR-044). Otherwise no change. |
-    | `approved`, past the window | `get_order`. No capture → `expired`. Capture → `requires_review`. |
+    | `approved`, past the window | `get_order`. No capture (including `VOIDED` or not found) → `expired`. Capture → `requires_review`. |
     | `processing`, older than 10 min | `get_order`. Capture COMPLETED → `completed` (or `requires_review` on mismatch). DECLINED → `failed`. PENDING → no change. Order still APPROVED with no capture → re-send capture with the **same** capture request ID (still customer-requested). Order VOIDED or not found → `failed`. |
     | `processing`, older than 24 h | Raise a `manual_review` flag and operator alert once, keep `processing`, and keep checking (FR-033). |
 
   - A daily cleanup removes expired idempotency records.
+  - Each item's T2 locks the order, then the payment, re-reads, and applies (R5).
 - **Rationale**: Recovery reuses the service layer and state machine, so it cannot bypass the
   invariants. SKIP LOCKED avoids double work without a separate scheduler.
 - **Spec alignment note**: FR-048 says "if PayPal has no order, recovery moves the attempt to
@@ -241,8 +292,10 @@ checked against the Sandbox in a manual run before release (Constitution VI, Tie
 ## R10. Audit trail and operator alerts
 
 - **Decision**:
-  - An `audit_entries` table that only allows inserts. A PostgreSQL trigger raises an error on
-    `UPDATE` and `DELETE` (FR-037). Each entry has `kind` `status_change` or `event`. A CHECK
+  - An `audit_entries` table that only allows inserts. A PostgreSQL row trigger raises an error
+    on `UPDATE` and `DELETE`, and a statement trigger raises on `TRUNCATE` (FR-037). Row
+    triggers do not fire on `TRUNCATE`, and the app role owns the table, so without the second
+    trigger the whole trail could be erased (finding V5). Each entry has `kind` `status_change` or `event`. A CHECK
     constraint requires `from_status` and `to_status` when the kind is `status_change`
     (INV-007).
   - A `review_flags` table backs the operator review list (FR-038) and "operator alert" (spec

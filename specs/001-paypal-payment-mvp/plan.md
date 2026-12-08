@@ -133,7 +133,7 @@ Dockerfile
 scripts/check_migrations.sh
 
 migrations/
-└── versions/                  # 0001_initial (tables, partial indexes, CHECKs, audit trigger), 0002_seed_catalog
+└── versions/                  # 0001_initial (tables, partial indexes, CHECKs, composite FKs, audit and pairing triggers), 0002_seed_catalog
 
 src/payment_service/
 ├── config.py                  # Settings: the only reader of the environment
@@ -210,9 +210,14 @@ The import-linter contracts in `.importlinter`:
   1. validates the transition against the table;
   2. applies the order side effects (`paid`, `review_hold`);
   3. inserts exactly one `status_change` audit entry.
-- Constraints back this up at the database level:
-  - CHECK constraints: a completed payment must carry a capture ID and the exact amount, and a
-    payment can be processing only after a capture request;
+- Constraints back this up at the database level (full list in data-model.md):
+  - CHECK constraints, with every term `IS NOT NULL`-guarded: a completed payment must carry a
+    capture ID, the exact captured amount and currency, and a capture the service requested; a
+    processing payment must have its capture request time and request ID;
+  - composite FKs: a payment's amount equals its order's total (INV-002), and an order can only
+    be paid by one of its own payments (INV-006);
+  - a deferred constraint trigger: an order is paid if and only if its `paid_payment_id` is the
+    order's completed payment (INV-006);
   - partial unique indexes: one active attempt and one completed payment per order.
 - `requires_review` is internal. The API maps it to `processing` at serialization (FR-017).
 
@@ -220,15 +225,25 @@ The import-linter contracts in `.importlinter`:
 
 | Use case | T1 (commit before PayPal) | PayPal call | T2 |
 |---|---|---|---|
-| Initiate | Lock order. Check idempotency, paid, review_hold, active attempt (FR-049). Insert payment `awaiting_approval` with `paypal_create_request_id`, plus audit | `create_order` | Lock payment. Store `paypal_order_id`, `approval_url`, `approval_expires_at`. Complete the idempotency record (201) |
-| Capture | Lock order then payment. If `awaiting_approval`, first run the approval check (its own short T: `get_order` then → approved). Then → `processing`, set `capture_requested_at` and `paypal_capture_request_id`, plus audit | `capture_order` | Lock and re-read. Apply the mapping in [paypal-integration.md](contracts/paypal-integration.md). Complete the idempotency record (200/202) |
-| Return / cancel redirect | none | `get_order` | Lock payment. → approved / cancelled / unchanged |
-| Webhook | none | `verify_webhook` | **One transaction**: insert `webhook_events` (unique), lock payment, apply transition, insert review flag. Commit, then 200 |
-| Recovery item | Claim with `FOR UPDATE SKIP LOCKED` and stamp `last_recovery_check_at` (short T) | `get_order` / replay create / re-send capture | Lock and re-read, then apply |
+| Initiate | Lock order. Check idempotency, paid, review_hold, active attempt (FR-049). Insert payment `awaiting_approval` with `paypal_create_request_id` and the create lease, plus audit. A retry of an attempt with no PayPal reference takes the lease instead (R6) | `create_order` (same `PayPal-Request-Id` on every re-drive) | Lock order then payment. Store `paypal_order_id`, `approval_url`, `approval_expires_at`, clear the lease. Complete the idempotency record (201). On `PayPalUnavailable`, clear the lease and answer 503 without completing the record |
+| Capture | Lock order then payment. If `awaiting_approval`, first run the approval check (its own short T: `get_order` then → approved). Then → `processing`, set `capture_requested_at` and `paypal_capture_request_id`, plus audit | `capture_order` | Lock order then payment, and re-read. Apply the mapping in [paypal-integration.md](contracts/paypal-integration.md). Complete the idempotency record (200/202) |
+| Return / cancel redirect | none | `get_order` | Lock order then payment. → approved / cancelled / unchanged |
+| Webhook | none | `verify_webhook` | **One transaction**: look up the payment (no lock), lock order then payment, insert `webhook_events` (unique), apply transition, insert review flag. Commit, then 200 |
+| Recovery item | Claim with `FOR UPDATE SKIP LOCKED` and stamp `last_recovery_check_at` (short T) | `get_order` / replay create (takes the create lease) / re-send capture | Lock order then payment, re-read, then apply |
+
+**Lock order rule (R5)**: every transaction that changes a payment locks the `orders` row and
+then the `payments` row through one repository helper, before any other write. This includes
+inserts into tables with an FK to the payment, which lock the payment row too. The only
+exception is the recovery claim, which never waits. The rule was checked on PostgreSQL 16: with
+the webhook and recovery locking the payment first, a capture/webhook/recovery race deadlocked
+in 12 of 12 runs, and with the rule in 0 of 12 (finding V3 below).
 
 On a crash between T1 and T2, the persisted intent (request IDs, `processing`) lets the worker
-finish the job. Customer retries hit the idempotency record. That record is either replayed, or
-completed lazily once the payment is final.
+finish the job. Customer retries hit the idempotency record. A completed record is replayed. An
+`in_progress` capture record answers 409 until the payment is final, then completes lazily. An
+`in_progress` initiate record completes as soon as the payment has its PayPal reference, and
+until then a retry re-drives `create_order` with the same request ID when no other call holds
+the lease (R6).
 
 ### 3. Idempotency
 
@@ -237,7 +252,11 @@ The full design is in research R6. In short:
 - Keys are scoped by (operation, target).
 - The stored HTTP status and body are replayed.
 - Concurrent duplicates get `409 request_in_progress` with `Retry-After: 2`.
-- A new key on an active attempt is mapped to that attempt.
+- An initiate key completes only once the approval link is known (or the attempt is final), so
+  every stored initiate response carries the link. A lost create response is re-driven by the
+  retry itself, under a lease on the payment row, with the same `PayPal-Request-Id`. A
+  `provider_unavailable` answer is never stored.
+- A new key on an active attempt is mapped to that attempt, and follows the same initiate rule.
 - `PayPal-Request-Id` values are persisted **before** the first PayPal call and reused for
   every retry and for recovery. PayPal's single capture per order is a second line of defense.
 
@@ -293,7 +312,8 @@ Coverage by risk:
 | Postback webhook verification (R8) | No certificate handling | Depends on PayPal's verify API. Mitigated by 503 and redelivery, and by recovery polling |
 | Not storing the raw webhook payload (R11) | No payer PII at rest (FR-019) | Less forensic detail; only selected fields are kept |
 | In-memory rate limiter (R12) | No extra infrastructure | Correct only with a single API replica |
-| DB trigger for append-only audit (R10) | Enforced even against application bugs; testable | Alembic must manage the trigger explicitly (raw SQL in the migration) |
+| DB triggers for append-only audit (R10) | Enforced even against application bugs, for `UPDATE`, `DELETE` and `TRUNCATE`; testable | Alembic must manage the triggers explicitly (raw SQL in the migration). A superuser can still drop them; the app role must not be one |
+| Invariants in the schema: composite FKs and a deferred constraint trigger (data-model.md) | INV-002 and INV-006 hold even against application bugs | Payment and order rows must be written in an order that satisfies the FKs; the trigger runs at commit |
 
 ## Unresolved Risks & Spec Alignment Items
 
@@ -317,21 +337,40 @@ Re-checked against the Phase 1 artifacts:
   resolved by user-approved spec amendments. ✅
 - **II**: The ports in `domain/ports.py` and the composition roots in `api/deps.py` and
   `worker/main.py` match the import contracts. ✅
-- **III**: data-model.md CHECKs and partial indexes encode INV-001 to INV-004 and INV-006.
+- **III**: data-model.md CHECKs, partial indexes, composite FKs and the deferred
+  `order_paid_pairing` trigger encode INV-001 to INV-004 and INV-006. Nine invariant-breaking
+  states that the first schema accepted are rejected by the revised one on PostgreSQL 16, and
+  the normal flow still passes (finding V2).
   [paypal-integration.md](contracts/paypal-integration.md) maps every PayPal outcome to a
   valid transition or to `requires_review`. No path leads to `completed` without a matching
   capture the service requested. ✅
 - **IV**: openapi.yaml exposes no secret fields. Operator auth uses a header key that is never
   logged. Webhooks are verified before any database write. ✅
-- **V**: Each webhook is handled in a single transaction. 503 on failure. Migrations include
-  the trigger and a downgrade. ✅
+- **V**: Each webhook is handled in a single transaction. 503 on failure. All payment-changing
+  transactions take locks in one order (orders, then payments). Migrations include the triggers
+  and a downgrade. ✅
 - **VI**: quickstart.md separates Tier 1 and Tier 2. The guard and the default marker
   exclusion are specified. ✅
 - **VII**: Audit entries carry a correlation ID and a source. Logging is redacted. Health
   endpoints are specified. ✅
 
 **Gate result (post-design)**: PASS. K1 and K2 are resolved (FR-048 and FR-010 amended by
-the user).
+the user). The pstack design review findings V1–V5 are resolved (below).
+
+## Design Review (pstack interrogate, 2026-12-08)
+
+Three adversaries probed plan.md, data-model.md, contracts/ and research.md against the
+constitution and the approved spec. Five findings were reproduced, and all five were resolved
+with the user's approval. The spec was not changed. Each fix was re-checked with the same kind
+of probe that proved the finding.
+
+| ID | Finding | Resolution | Re-check |
+|---|---|---|---|
+| V1 | A same-key initiate retry after a lost create response got `409` until expiry; an FR-049 key stored `approval_url: null` forever; a stored 503 replayed forever (FR-048, FR-049, ERR-011) | R6: an initiate key completes only once the approval link is known; retries re-drive `create_order` with the same request ID under a lease on the payment row; 503 is never stored | Rule model: lost response, PayPal down then recovery, FR-049 new key, and in-flight duplicates. Each gives the approval link or 409, and PayPal creates 1 order |
+| V2 | The schema accepted completed payments without captured amount or capture request, mismatched or negative amounts, processing without a request ID, and orders paid by a failed or foreign payment (INV-002, INV-003, INV-006) | data-model.md: NULL-guarded CHECKs, `amount > 0`, composite FKs, deferred `order_paid_pairing` trigger | PostgreSQL 16: the 9 invalid states are rejected, and the valid flows are accepted |
+| V3 | Webhook, recovery and redirect T2 locked the payment before the order, which deadlocks against capture (FR-024, US3-9) | Lock order rule for every payment-changing transaction; the webhook inserts `webhook_events` after the locks | PostgreSQL 16: 12/12 deadlocks before, 0/12 after |
+| V4 | Contract: `approved` + `VOIDED`/404 → expired with no window condition (FR-031, FR-034) | paypal-integration.md: past window → expired, otherwise no change | Table re-read against R9 |
+| V5 | `TRUNCATE` erased the audit trail despite the row trigger (FR-037) | Statement trigger `audit_entries_no_truncate` | PostgreSQL 16: `TRUNCATE` and `TRUNCATE … CASCADE` are rejected |
 
 ## Complexity Tracking
 
@@ -339,4 +378,6 @@ No constitution violations. Two items look like added complexity but follow dire
 requirements:
 
 - The separate worker process is required by FR-031 and Constitution V.
-- The DB trigger is required by Constitution VII's "0 UPDATE/DELETE paths" criterion.
+- The DB triggers are required by Constitution VII's "0 UPDATE/DELETE paths" criterion.
+- The `order_paid_pairing` constraint trigger is required to make INV-006 hold in the database
+  (Constitution III, V). A plain CHECK cannot compare rows across two tables.
