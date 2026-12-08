@@ -67,11 +67,17 @@ The amount always comes from the order row (FR-003). No client input reaches thi
 | PayPal order status | Local awaiting_approval | Local approved |
 |---|---|---|
 | `CREATED` / `PAYER_ACTION_REQUIRED` | no change (cancel path → cancelled, FR-046; past window → expired) | n/a |
-| `APPROVED`, no captures | → approved | no change (past window → expired) |
+| `APPROVED`, no captures | → approved | no change (recovery past window → expired, FR-034) |
 | `COMPLETED` or any capture present | → requires_review (unrequested capture, FR-044) | → requires_review |
-| `VOIDED` / 404 | past window → expired, otherwise no change | → expired |
+| `VOIDED` / 404 | past window → expired, otherwise no change | past window → expired (FR-034), otherwise no change; recovery keeps checking (FR-031) |
 
 ## Webhook event mapping (after verification SUCCESS; one DB transaction per event)
+
+Locking: the payment is first looked up without a lock. The transaction then locks the
+`orders` row, then the `payments` row, and only then inserts the `webhook_events` row and applies
+the effect (research R5). The `webhook_events` insert has an FK to the payment, so inserting it
+before the locks would take a lock on the payment ahead of the order. An event for an unknown
+payment takes no row locks.
 
 Payment lookup order:
 

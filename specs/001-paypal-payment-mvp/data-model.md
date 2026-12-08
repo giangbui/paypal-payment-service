@@ -11,6 +11,8 @@ This model covers PostgreSQL 16 accessed through SQLAlchemy 2 and Alembic. Share
 - Status values are `TEXT` with `CHECK (… IN (…))`. Native enums are avoided because they make
   Alembic downgrades harder.
 - No column stores payer personal data (FR-019).
+- A transaction that changes a payment locks its `orders` row, then its `payments` row, before any
+  other write that touches or references the payment (research R5).
 
 ---
 
@@ -46,16 +48,24 @@ Requirement: FR-001.
 |---|---|---|
 | public_id | TEXT UNIQUE NOT NULL | `ord_` prefix and 128 random bits (FR-018) |
 | status | TEXT NOT NULL | `unpaid` \| `paid` |
-| total_amount | NUMERIC(12,2) NOT NULL | Sum of line totals; `CHECK (total_amount <= 10000.00)` |
+| total_amount | NUMERIC(12,2) NOT NULL | Sum of line totals; `CHECK (total_amount >= 0 AND total_amount <= 10000.00)` |
 | currency | CHAR(3) NOT NULL | `'USD'` |
 | review_hold | BOOLEAN NOT NULL DEFAULT false | true while any payment of the order is `requires_review` (FR-044) |
-| paid_payment_id | BIGINT NULL FK → payments.id | Set in the same transaction that completes the payment (FR-013) |
+| paid_payment_id | BIGINT NULL | Composite FK `(paid_payment_id, id) → payments (id, order_id)`, `DEFERRABLE INITIALLY DEFERRED`. Set in the same transaction that completes the payment (FR-013) |
 | created_at, paid_at | TIMESTAMPTZ | |
 
-- Constraint: `CHECK ((status = 'paid') = (paid_payment_id IS NOT NULL))` (INV-006).
+- Constraints:
+  - `CHECK ((status = 'paid') = (paid_payment_id IS NOT NULL))` and
+    `CHECK ((status = 'paid') = (paid_at IS NOT NULL))` (INV-006);
+  - `UNIQUE (id, total_amount, currency)`, the target of the payments amount FK below (INV-002).
+    Because payments reference it, the order total cannot change once a payment exists (FR-008);
+  - the composite FK on `paid_payment_id` means an order can only be paid by one of its own
+    payments (INV-006);
+  - the deferred constraint trigger `order_paid_pairing` (see payments) checks at commit that a
+    paid order's `paid_payment_id` is `completed` (INV-006).
 - The order is immutable after creation: no service updates any column except `status`,
   `paid_payment_id`, `paid_at` and `review_hold` (FR-008).
-- Requirements: FR-002, FR-004, FR-008, FR-013, INV-001, INV-006.
+- Requirements: FR-002, FR-004, FR-008, FR-013, INV-001, INV-002, INV-006.
 
 ## order_lines
 
@@ -78,10 +88,11 @@ Requirements: FR-002, FR-008.
 | public_id | TEXT UNIQUE NOT NULL | `pay_` prefix and 128 random bits. Also sent to PayPal as `custom_id` and `invoice_id` |
 | order_id | BIGINT FK → orders.id NOT NULL | |
 | status | TEXT NOT NULL | See the state machine below |
-| amount | NUMERIC(12,2) NOT NULL | Copied from `orders.total_amount` at initiation (INV-002) |
+| amount | NUMERIC(12,2) NOT NULL | `CHECK (amount > 0)` (ERR-004). Copied from `orders.total_amount` at initiation, enforced by the composite FK `(order_id, amount, currency) → orders (id, total_amount, currency)` (INV-002) |
 | currency | CHAR(3) NOT NULL | `'USD'` |
 | paypal_create_request_id | UUID UNIQUE NOT NULL | `PayPal-Request-Id` for create, reused on every retry (FR-025, FR-048) |
-| paypal_order_id | TEXT UNIQUE NULL | Set once known (FR-048) |
+| paypal_order_id | TEXT UNIQUE NULL | Set once known (FR-048). Required from `approved` onward (CHECK below) |
+| create_lease_expires_at | TIMESTAMPTZ NULL | While in the future, one request is calling `create_order` for this payment; others get `request_in_progress` (research R6, FR-023, FR-048). Set in T1 and on each re-drive; cleared when the call returns |
 | approval_url | TEXT NULL | `payer-action` or `approve` link |
 | approval_expires_at | TIMESTAMPTZ NULL | PayPal order creation time + approval window (2 h 45 min, R7) |
 | paypal_capture_request_id | UUID UNIQUE NULL | Generated when the customer requests capture (T1), reused on retries |
@@ -101,11 +112,24 @@ Requirements: FR-002, FR-008.
   one active attempt per order (FR-006).
 - `UNIQUE (order_id) WHERE status = 'completed'`: at most one completed payment per order
   (INV-001).
-- `CHECK (status <> 'completed' OR (paypal_capture_id IS NOT NULL AND captured_amount = amount
-  AND captured_currency = currency))`: a completed payment has evidence and the exact amount
-  (INV-002, INV-003).
-- `CHECK (status <> 'processing' OR capture_requested_at IS NOT NULL)`: processing exists only
-  after a customer capture request (FR-011).
+- `UNIQUE (id, order_id)`: the target of the `orders.paid_payment_id` composite FK (INV-006).
+- `FOREIGN KEY (order_id, amount, currency) REFERENCES orders (id, total_amount, currency)`: the
+  payment amount always equals the order total (INV-002).
+- `CHECK (status <> 'completed' OR (paypal_capture_id IS NOT NULL AND captured_amount IS NOT NULL
+  AND captured_currency IS NOT NULL AND captured_amount = amount AND captured_currency = currency
+  AND capture_requested_at IS NOT NULL AND paypal_capture_request_id IS NOT NULL))`: a completed
+  payment has capture evidence, the exact amount, and a capture the service requested (INV-002,
+  INV-003, FR-012). The `IS NOT NULL` terms are required because a CHECK that evaluates to NULL
+  passes.
+- `CHECK (status <> 'processing' OR (capture_requested_at IS NOT NULL AND
+  paypal_capture_request_id IS NOT NULL))`: processing exists only after a customer capture
+  request, and always has the request ID that retries and recovery reuse (FR-011, FR-025).
+- `CHECK (status NOT IN ('approved','processing','completed') OR paypal_order_id IS NOT NULL)`.
+- Constraint trigger `order_paid_pairing`: `AFTER INSERT OR UPDATE` on both `orders` and
+  `payments`, `DEFERRABLE INITIALLY DEFERRED`. At commit it raises if the order's
+  `paid_payment_id` is not `completed`, or if a `completed` payment of the order is not its
+  `paid_payment_id`. With the partial unique index above, this makes INV-006 ("paid if and only
+  if exactly one completed payment") a database guarantee.
 - Index `(status, updated_at)` for recovery selection.
 
 ### Payment state machine (INV-005)
@@ -156,10 +180,10 @@ Side effects on the order, in the same transaction as the transition:
 | key | TEXT PRIMARY KEY | 1–255 characters of `[A-Za-z0-9_-]` |
 | operation | TEXT NOT NULL | `initiate` \| `capture` |
 | target_public_id | TEXT NOT NULL | Order public ID for initiate, payment public ID for capture |
-| state | TEXT NOT NULL | `in_progress` \| `completed` |
+| state | TEXT NOT NULL | `in_progress` \| `completed`. An `initiate` key completes only once its payment has `paypal_order_id` or a final status; a `provider_unavailable` answer is never stored (research R6) |
 | payment_id | BIGINT NULL FK → payments.id | |
 | response_status | SMALLINT NULL | Set when completed |
-| response_body | JSONB NULL | The exact replayed body, never containing PII |
+| response_body | JSONB NULL | The exact replayed body, never containing PII. For `initiate` it is rendered from the payment when the key completes, so it always carries the approval link (research R6) |
 | created_at | TIMESTAMPTZ NOT NULL | |
 | expires_at | TIMESTAMPTZ NOT NULL | `created_at + 24h`. Cleanup also skips rows whose payment is not final |
 
@@ -202,7 +226,9 @@ acknowledged with no change (FR-028). Requirements: FR-027 to FR-029, FR-047, FR
 | details | JSONB NOT NULL DEFAULT '{}' | Reason codes and amounts only, never secrets or PII |
 | created_at | TIMESTAMPTZ NOT NULL DEFAULT now() | |
 
-- A trigger `audit_entries_immutable` raises on `UPDATE` and `DELETE` (FR-037).
+- A row trigger `audit_entries_immutable` raises on `UPDATE` and `DELETE`, and a statement
+  trigger `audit_entries_no_truncate` raises on `TRUNCATE`, including a `TRUNCATE … CASCADE`
+  that reaches the table (FR-037). Row triggers do not fire on `TRUNCATE`.
 - `CHECK (kind <> 'status_change' OR source IN ('customer_request','notification','recovery'))`
   (FR-035).
 - Requirements: FR-035 to FR-038, INV-007.

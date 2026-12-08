@@ -23,6 +23,11 @@ implemented and tested on its own once the Foundational phase is complete.
 create request) and FR-010 (approval window 2 h 45 min) were amended in spec.md, and the tasks
 below implement the amended text.
 
+**Design review (plan.md § Design Review, pstack interrogate)**: findings V1–V5 resolved
+2026-12-08 in plan.md, data-model.md, research.md and contracts/paypal-integration.md. The
+tasks below were updated to match: T017, T021, T028, T029, T041, T043, T048, T051, T052, T063,
+T068, T069, T074, T078, T080, T081, T083, T084, T087.
+
 ## Format: `[ID] [P?] [Story] Description`
 
 - **[P]**: Can run in parallel (different files, no dependency on an incomplete task)
@@ -89,13 +94,16 @@ skeleton and the test harness. Every story depends on these.
 - [ ] T017 [P] Test the schema constraints on real PostgreSQL in `tests/integration/test_schema_constraints.py`:
   - currency CHECKs on data-model.md `products.currency`, `orders.currency` and `payments.currency`;
   - data-model.md `order_lines.quantity` range and `order_lines.line_total` equality;
-  - data-model.md `orders.total_amount` upper bound, and the `orders.status`/`orders.paid_payment_id` consistency CHECK;
-  - data-model.md `payments.status` value CHECK;
+  - data-model.md `orders.total_amount` bounds, and the `orders.status`/`orders.paid_payment_id` and `orders.status`/`orders.paid_at` consistency CHECKs;
+  - data-model.md `payments.status` value CHECK, and `payments.amount > 0`;
   - the two partial unique indexes on data-model.md `payments.order_id`;
-  - the completed-evidence CHECK on `payments.paypal_capture_id`, `payments.captured_amount` and `payments.captured_currency`;
-  - the processing CHECK on `payments.capture_requested_at`;
+  - the completed-evidence CHECK on `payments.paypal_capture_id`, `payments.captured_amount`, `payments.captured_currency`, `payments.capture_requested_at` and `payments.paypal_capture_request_id`, including the NULL cases (a completed row with NULL `captured_amount` must be rejected);
+  - the processing CHECK on `payments.capture_requested_at` and `payments.paypal_capture_request_id`, and the `payments.paypal_order_id` CHECK from `approved` onward;
+  - the composite FK from data-model.md `payments.amount` to `orders.total_amount` (a payment amount different from the order total is rejected, and the order total cannot change once a payment exists);
+  - the composite FK on data-model.md `orders.paid_payment_id` (an order paid by another order's payment is rejected);
+  - the deferred `order_paid_pairing` trigger: a completed payment whose order stays unpaid, an order paid by a failed payment, and a paid order whose payment leaves `completed` are each rejected at commit, while the normal flow (insert → approved → processing → completed + order paid in one transaction) commits;
   - the `audit_entries` status-change CHECK on `audit_entries.from_status` and `audit_entries.to_status`;
-  - the immutability trigger, which makes UPDATE and DELETE raise (INV-001, INV-002, INV-003, INV-006, FR-037).
+  - the immutability triggers, which make UPDATE, DELETE, `TRUNCATE` and `TRUNCATE payments CASCADE` raise (INV-001, INV-002, INV-003, INV-006, FR-012, FR-037; plan.md § Design Review V2, V5).
 - [ ] T018 [P] Test `transition()` in `tests/integration/test_transitions.py` (INV-005, INV-007, FR-013, FR-035):
   - each transition writes exactly one `status_change` audit entry in the same transaction;
   - a rollback leaves neither the change nor the entry;
@@ -119,20 +127,21 @@ skeleton and the test harness. Every story depends on these.
 
 ### Implementation for Foundational
 
-- [ ] T021 Implement `Settings` in `src/payment_service/config.py`. It holds all the R13 settings, the thresholds (recovery threshold 10 min, configurable 1–60 min, max recovery 24 h, idempotency retention 24 h, approval window 2 h 45 min with a 2 h 50 min maximum) and the FR-051 rate-limit defaults. It exposes readiness facts: the Sandbox URL in use, credentials present, webhook ID present, and operator key validity (FR-039, FR-040, FR-045).
+- [ ] T021 Implement `Settings` in `src/payment_service/config.py`. It holds all the R13 settings, the thresholds (recovery threshold 10 min, configurable 1–60 min, max recovery 24 h, idempotency retention 24 h, approval window 2 h 45 min with a 2 h 50 min maximum, create lease 90 s per research R6) and the FR-051 rate-limit defaults. It exposes readiness facts: the Sandbox URL in use, credentials present, webhook ID present, and operator key validity (FR-039, FR-040, FR-045).
 - [ ] T022 [P] Implement structlog JSON logging in `src/payment_service/observability/logging.py`, with a redaction processor and a `contextvars` correlation ID (FR-041, FR-042).
 - [ ] T023 [P] Implement `Money` and the order-total computation in `src/payment_service/domain/money.py` (FR-002, R3).
 - [ ] T024 [P] Implement public ID generation and validation, the 128-bit IDs of data-model.md `products.public_id`, `orders.public_id` and `payments.public_id`, in `src/payment_service/domain/ids.py` (FR-018).
 - [ ] T025 [P] Implement `PaymentStatus`, the transition table and the customer-facing mapping in `src/payment_service/domain/states.py`. Use the values of data-model.md `payments.status` and `orders.status`, and the table in data-model.md § Payment state machine (INV-005, FR-017).
 - [ ] T026 [P] Implement the domain errors in `src/payment_service/domain/errors.py`. Each maps 1:1 to the `Error.code` values in `contracts/openapi.yaml` and to the ERR-### IDs (ERR-001 to ERR-019; infrastructure).
 - [ ] T027 Implement the ports in `src/payment_service/domain/ports.py`. They are typed `Protocol`s: `PayPalGateway` and its result and error types exactly as in `contracts/paypal-integration.md`, plus `Clock`, `IdGenerator`, the repository protocols and `UnitOfWork` (FR-025; Constitution II; infrastructure).
-- [ ] T028 Implement the SQLAlchemy ORM models for all eight entities in `src/payment_service/repositories/models.py`. Every column, type, nullability and CHECK must match data-model.md (`products.*`, `orders.*`, `order_lines.*`, `payments.*`, `idempotency_keys.*`, `webhook_events.*`, `audit_entries.*`, `review_flags.*`). Make `orders.paid_payment_id` a `use_alter` FK (plan K8) (INV-001, INV-002, INV-003).
+- [ ] T028 Implement the SQLAlchemy ORM models for all eight entities in `src/payment_service/repositories/models.py`. Every column, type, nullability and CHECK must match data-model.md (`products.*`, `orders.*`, `order_lines.*`, `payments.*`, `idempotency_keys.*`, `webhook_events.*`, `audit_entries.*`, `review_flags.*`). Make `orders.paid_payment_id` a `use_alter` composite FK `(paid_payment_id, id) → payments (id, order_id)`, deferrable (plan K8), and declare the composite FK from `payments.(order_id, amount, currency)` to `orders.(id, total_amount, currency)` (INV-001, INV-002, INV-003, INV-006).
 - [ ] T029 Create the Alembic migration `migrations/versions/0001_initial.py` (INV-001, INV-003, FR-037; infrastructure) with:
   - all tables, CHECKs and unique constraints from data-model.md;
   - the partial unique indexes on data-model.md `payments.order_id`;
   - the `(status, updated_at)` index on data-model.md `payments.status`;
-  - the `audit_entries_immutable` trigger in raw SQL;
-  - the deferred FK for data-model.md `orders.paid_payment_id`;
+  - the `audit_entries_immutable` row trigger and the `audit_entries_no_truncate` statement trigger in raw SQL;
+  - the deferred `order_paid_pairing` constraint trigger on `orders` and `payments`, in raw SQL (INV-006);
+  - the composite FKs and unique keys of data-model.md `payments.amount` and `orders.paid_payment_id` (the latter deferred);
   - a complete `downgrade()` (Constitution V).
 - [ ] T030 [P] Implement the engine, session factory and `UnitOfWork` (READ COMMITTED, explicit commit and rollback) in `src/payment_service/repositories/session.py` (FR-013, INV-007; infrastructure).
 - [ ] T031 [P] Implement an insert-only audit repository in `src/payment_service/repositories/audit_repo.py`. It writes data-model.md `audit_entries.kind`, `audit_entries.event_type`, `audit_entries.source`, `audit_entries.correlation_id`, `audit_entries.client_reference`, `audit_entries.details` (no PII), `audit_entries.payment_id`, `audit_entries.order_id`, `audit_entries.paypal_reference` and `audit_entries.created_at`, and provides an ordered history query per payment (FR-035, FR-036, FR-038).
@@ -174,7 +183,10 @@ succeed (spec US1-1 to US1-10).
   - paid order → ERR-002;
   - zero total → ERR-004;
   - `review_hold` → `order_under_review`;
-  - an active attempt is returned instead of creating a new one.
+  - an active attempt is returned instead of creating a new one;
+  - the create response is lost → 503 `provider_unavailable`, not stored; a retry with the same key re-sends `create_order` with the same `paypal_create_request_id` and gets 201 **with** `approval_url`; PayPal holds 1 order;
+  - a retry while `payments.create_lease_expires_at` is in the future → 409 `request_in_progress`, no gateway call;
+  - a new key (FR-049) on an attempt whose reference is not yet known never stores a body without `approval_url`, and returns the link once known (plan.md § Design Review V1; research R6).
 - [ ] T042 [P] [US1] Test capture in `tests/unit/test_payments_capture.py`. Cover every row of the capture result mapping in `contracts/paypal-integration.md`:
   - COMPLETED → completed and order paid;
   - PENDING → processing;
@@ -189,7 +201,8 @@ succeed (spec US1-1 to US1-10).
   - a failed attempt allows a new attempt that completes (FR-007, FR-009, FR-011 to FR-015, ERR-006, ERR-009).
 - [ ] T043 [P] [US1] Test the redirects in `tests/unit/test_checkout_redirects.py` (FR-009, FR-034, FR-046):
   - return → approval check only, never a capture;
-  - cancel → `cancelled` if PayPal shows the order not approved, `approved` if it shows it approved, unchanged if PayPal is unreachable.
+  - cancel → `cancelled` if PayPal shows the order not approved, `approved` if it shows it approved, unchanged if PayPal is unreachable;
+  - a local `approved` payment whose PayPal order is `VOIDED` or not found, inside the window → unchanged (contracts/paypal-integration.md order status mapping; plan.md § Design Review V4).
 - [ ] T044 [P] [US1] Test the API contract in `tests/contract/test_orders_payments_api.py` (FR-003, FR-020, ERR-003, ERR-015):
   - `POST /v1/orders`, `POST /v1/orders/{id}/payments`, `POST /v1/payments/{id}/capture` and `GET /v1/checkout/{return,cancel}` validate against `contracts/openapi.yaml`;
   - any `amount`, `price`, `currency`, `total` or `value` key at any depth → 422 `amount_fields_not_accepted`;
@@ -201,11 +214,11 @@ succeed (spec US1-1 to US1-10).
 
 - [ ] T046 [P] [US1] Implement the products repository in `src/payment_service/repositories/products_repo.py`. It lists active products and fetches by public ID, using data-model.md `products.public_id`, `products.name`, `products.unit_price`, `products.currency` and `products.active` (FR-001, FR-002).
 - [ ] T047 [P] [US1] Implement the orders repository in `src/payment_service/repositories/orders_repo.py`. It inserts an order with data-model.md `orders.total_amount` (≤ 10,000.00) and `orders.currency`, and its snapshotted lines (data-model.md `order_lines.order_id`, `order_lines.product_id`, `order_lines.line_no`, `order_lines.product_name`, `order_lines.unit_price`, `order_lines.quantity`, `order_lines.line_total`), and provides `get_for_update`. It has no general update method (FR-008).
-- [ ] T048 [P] [US1] Implement the payments repository in `src/payment_service/repositories/payments_repo.py`. It provides insert, get by public ID or `paypal_order_id`, `get_for_update` (lock order first, then payment), the active-attempt lookup, and setters for data-model.md `payments.paypal_create_request_id`, `payments.paypal_order_id`, `payments.approval_url`, `payments.approval_expires_at`, `payments.paypal_capture_request_id`, `payments.capture_requested_at`, `payments.paypal_capture_id`, `payments.captured_amount`, `payments.captured_currency` and `payments.failure_reason`. It sets data-model.md `payments.amount` and `payments.currency` from `orders.total_amount` at initiation (INV-002). All status changes go only through `transition()` (FR-005, FR-006, FR-013, FR-024, FR-048).
+- [ ] T048 [P] [US1] Implement the payments repository in `src/payment_service/repositories/payments_repo.py`. It provides insert, get by public ID or `paypal_order_id`, `lock_order_then_payment()` (the only way to lock a payment: plain read for `order_id`, then `orders` FOR UPDATE, then `payments` FOR UPDATE; research R5), the active-attempt lookup, the create-lease take and clear on data-model.md `payments.create_lease_expires_at`, and setters for data-model.md `payments.paypal_create_request_id`, `payments.paypal_order_id`, `payments.approval_url`, `payments.approval_expires_at`, `payments.paypal_capture_request_id`, `payments.capture_requested_at`, `payments.paypal_capture_id`, `payments.captured_amount`, `payments.captured_currency` and `payments.failure_reason`. It sets data-model.md `payments.amount` and `payments.currency` from `orders.total_amount` at initiation (INV-002). All status changes go only through `transition()` (FR-005, FR-006, FR-013, FR-024, FR-048).
 - [ ] T049 [P] [US1] Implement the catalog service in `src/payment_service/services/catalog.py` (FR-001).
 - [ ] T050 [US1] Implement the ordering service in `src/payment_service/services/ordering.py`: validation bounds, `Money` totals, an immutable insert, and `get_order` (FR-002, FR-004, FR-008).
-- [ ] T051 [US1] Implement `initiate_payment` in `src/payment_service/services/payments.py`, using the T1/PayPal/T2 pattern of plan.md § Design 2. Send `custom_id` and `invoice_id` set to the payment's public ID. On `PayPalUnavailable`, return a retryable `provider_unavailable` and leave the attempt `awaiting_approval` (FR-005, FR-006, FR-048, ERR-011).
-- [ ] T052 [US1] Implement `check_approval` and `check_cancel` in `src/payment_service/services/payments.py`, following the order status mapping table in `contracts/paypal-integration.md` (FR-009, FR-046).
+- [ ] T051 [US1] Implement `initiate_payment` in `src/payment_service/services/payments.py`, using the T1/PayPal/T2 pattern of plan.md § Design 2. Send `custom_id` and `invoice_id` set to the payment's public ID. T1 sets the create lease. On `PayPalUnavailable`, clear the lease, return a retryable `provider_unavailable` that is not stored as the key's outcome, and leave the attempt `awaiting_approval`. T2 calls `lock_order_then_payment()` (research R5, R6) (FR-005, FR-006, FR-048, ERR-011).
+- [ ] T052 [US1] Implement `check_approval` and `check_cancel` in `src/payment_service/services/payments.py`, following the order status mapping table in `contracts/paypal-integration.md`. Each applies its result in a T2 that calls `lock_order_then_payment()` (research R5) (FR-009, FR-046).
 - [ ] T053 [US1] Implement `capture_payment` in `src/payment_service/services/payments.py` (FR-011 to FR-015, FR-044):
   - T1: approval check if needed, then → processing with `capture_requested_at` and a new `paypal_capture_request_id`;
   - call PayPal;
@@ -265,8 +278,9 @@ with another target gives 422 (spec US3-1 to US3-8, SC-002).
   - a replay returns the stored status and body;
   - a different operation or target → `idempotency_key_conflict`;
   - an `in_progress` key → `request_in_progress` with `retry_after_seconds=2`;
-  - lazy completion once the linked payment is final;
-  - a new key on an active attempt maps to that attempt;
+  - capture: lazy completion once the linked payment is final;
+  - initiate: an `in_progress` key completes as soon as the payment has `paypal_order_id` (for example recorded by recovery) or is final, and the stored body contains `approval_url`; it re-drives `create_order` when the create lease is free and answers 409 when it is held; `provider_unavailable` is never stored;
+  - a new key on an active attempt maps to that attempt and follows the initiate rules;
   - after retention, a key is treated as new but cannot cause a second effect.
 - [ ] T064 [P] [US3] Test same-key concurrency in `tests/integration/test_idempotency_concurrency.py`. Run 2–20 threads with the same key for initiate and for capture. Exactly 1 `create_order` or `capture_order` reaches the fake gateway, 1 transition and 1 audit entry are written, and all completed responses are identical (Constitution III, FR-023).
 - [ ] T065 [P] [US3] Test conflicting-key concurrency in `tests/integration/test_conflicting_concurrency.py`. Run parallel initiates with different keys on one order, and parallel captures with different keys on one payment. At most 1 active attempt and at most 1 capture exist, the invariants hold, and the losers get the recorded outcome or a valid error (FR-024, INV-001, INV-004).
@@ -275,8 +289,8 @@ with another target gives 422 (spec US3-1 to US3-8, SC-002).
 ### Implementation for User Story 3
 
 - [ ] T067 [P] [US3] Implement the idempotency repository in `src/payment_service/repositories/idempotency_repo.py`. It does `insert … ON CONFLICT (key) DO NOTHING`, `get`, `complete`, and deletes expired rows while skipping non-final payments. It uses data-model.md `idempotency_keys.key`, `idempotency_keys.operation`, `idempotency_keys.target_public_id`, `idempotency_keys.state`, `idempotency_keys.payment_id`, `idempotency_keys.response_status`, `idempotency_keys.response_body`, `idempotency_keys.created_at` and `idempotency_keys.expires_at` (FR-026).
-- [ ] T068 [US3] Implement the `begin`, `replay`, `complete`, `complete_lazily` and `cleanup_expired` services in `src/payment_service/services/idempotency.py` (research R6) (FR-020, FR-021, FR-022, FR-023, FR-026, FR-049).
-- [ ] T069 [US3] Integrate idempotency into `initiate_payment` and `capture_payment` in `src/payment_service/services/payments.py`. The key is recorded in T1 and completed with the exact response in T2. For FR-049, a new key on an active attempt is stored as completed, pointing at that attempt and returning 200.
+- [ ] T068 [US3] Implement the `begin`, `replay`, `complete`, `complete_lazily` and `cleanup_expired` services in `src/payment_service/services/idempotency.py`, with the separate capture and initiate completion rules of research R6 (FR-020, FR-021, FR-022, FR-023, FR-026, FR-048, FR-049).
+- [ ] T069 [US3] Integrate idempotency into `initiate_payment` and `capture_payment` in `src/payment_service/services/payments.py`. The key is recorded in T1. A capture key is completed with the exact response in T2. An initiate key is completed only when the payment has its PayPal reference or a final status, and a `provider_unavailable` answer is not stored (research R6). For FR-049, a new key on an active attempt is bound to that attempt; it is completed with 200 and the approval link once the link is known.
 - [ ] T070 [US3] Map `request_in_progress` to `409` with a `Retry-After` header and `idempotency_key_conflict` to 422, and make replays return the stored status code. Files: `src/payment_service/api/routes/payments.py` and `src/payment_service/api/errors.py` (FR-022, FR-023, ERR-007, ERR-008).
 
 **Checkpoint**: US1–US3 (all P1) are complete. This is the MVP's core payment-safety slice.
@@ -306,7 +320,7 @@ US4-1 to US4-9).
   - a forged event with a real event's ID does not block the real event later (R11);
   - `PAYMENT.CAPTURE.COMPLETED` before `CHECKOUT.ORDER.APPROVED` ends `completed` with no backward transition;
   - an amount mismatch → `requires_review`, the order gets `review_hold`, and a new initiate → `order_under_review`.
-- [ ] T074 [P] [US4] Test the race between a customer capture request and a verified `PAYMENT.CAPTURE.COMPLETED` for the same payment in `tests/integration/test_capture_webhook_race.py`. Exactly 1 transition to `completed` and 1 status-change audit entry are written (US3-9, FR-024, INV-007).
+- [ ] T074 [P] [US4] Test the race between a customer capture request and a verified `PAYMENT.CAPTURE.COMPLETED` for the same payment in `tests/integration/test_capture_webhook_race.py`. Also race a recovery T2 and a return redirect check on the same payment. Repeat at least 20 times. Exactly 1 transition to `completed` and 1 status-change audit entry are written, and no transaction fails with a deadlock (SQLSTATE `40P01`) (US3-9, FR-024, INV-007; plan.md § Design Review V3).
 
 ### Implementation for User Story 4
 
@@ -315,7 +329,7 @@ US4-1 to US4-9).
 - [ ] T077 [US4] Implement `raise_flag(reason, payment, event, ctx)` in `src/payment_service/services/review.py`. It inserts a flag, writes an audit `event` entry and emits a `CRITICAL` log line with the payment ID and correlation ID. Together these form the "operator alert" defined in spec.md Context (FR-033, FR-044, FR-050).
 - [ ] T078 [US4] Implement `handle_webhook(headers, raw_body)` in `src/payment_service/services/webhooks.py` (FR-027 to FR-029, FR-047, FR-050):
   1. verify;
-  2. in one transaction: dedupe insert, look up the payment (`custom_id`, then the PayPal order ID), lock it, apply the mapping table through `transition()` or `raise_flag`;
+  2. in one transaction: look up the payment without a lock (`custom_id`, then the PayPal order ID), `lock_order_then_payment()`, then the dedupe insert, then apply the mapping table through `transition()` or `raise_flag` (research R5: no write that references the payment before the locks);
   3. commit.
 - [ ] T079 [US4] Implement `POST /v1/webhooks/paypal` in `src/payment_service/api/routes/webhooks.py`. Read `await request.body()` raw, apply no rate limit, and map results to 200, 400 and 503 per `contracts/openapi.yaml` (FR-027, FR-047, FR-051, ERR-012, ERR-018).
 
@@ -338,18 +352,20 @@ behave as specified (spec US5-1 to US5-8, SC-005).
 - [ ] T080 [P] [US5] Test the recovery rules in `tests/unit/test_recovery_rules.py`. Cover every row of research.md R9 with the fake gateway and fake clock (FR-010, FR-014, FR-030 to FR-034, FR-048, ERR-014):
   - stale `awaiting_approval` with no reference → replay create with the same request ID → reference recorded, or `failed` on a non-transient error;
   - window passed → `expired`, or `requires_review` if a capture is found;
-  - `approved` within the window → no change, or `requires_review` on a capture;
+  - `approved` within the window → no change, or `requires_review` on a capture; `approved` past the window with `VOIDED` or not found → `expired`;
+  - the stale-create rule skips a payment whose create lease is held;
   - `processing` → completed, failed, unchanged (pending), or re-sent capture with the same capture request ID;
   - `processing` older than 24 h → one flag and one alert, status kept.
 - [ ] T081 [P] [US5] Test crash windows in `tests/integration/test_crash_windows.py` (FR-025, FR-030, FR-048, ERR-010, ERR-011):
   - kill between T1 and T2 on capture → status stays `processing`, a customer retry with the same key → 409 or 202, and after the worker runs → `completed` with no second capture;
-  - kill between T1 and T2 on initiate → a retry with the same key reuses the attempt and PayPal creates no second order.
+  - kill between T1 and T2 on initiate → a retry with the same key reuses the attempt, PayPal creates no second order, and the retry's response contains `approval_url`;
+  - initiate with PayPal down, then the worker records the reference → the next same-key retry gets 201 with `approval_url` (not 409, not a stored 503) (FR-048, ERR-011, US5-6; plan.md § Design Review V1).
 - [ ] T082 [P] [US5] Test the worker on PostgreSQL in `tests/integration/test_recovery_worker.py`. Two workers running at once with `SKIP LOCKED` process each payment once. Idempotency cleanup removes only expired keys whose payments are final. SC-005 timing is measured with the fake clock (SC-005).
 
 ### Implementation for User Story 5
 
-- [ ] T083 [P] [US5] Add the recovery selection queries to `src/payment_service/repositories/payments_repo.py`. They claim batches by status and age with `FOR UPDATE SKIP LOCKED`, and stamp data-model.md `payments.last_recovery_check_at` and `payments.manual_review_flagged_at` (FR-031, FR-033, FR-048).
-- [ ] T084 [US5] Implement the recovery rules in `src/payment_service/services/recovery.py`, exactly as in research.md R9: PayPal is queried outside any transaction, and outcomes are applied through `transition()` and `raise_flag()`. Never start a capture the customer did not request (FR-030 to FR-034, FR-048).
+- [ ] T083 [P] [US5] Add the recovery selection queries to `src/payment_service/repositories/payments_repo.py`. They claim batches by status and age with `FOR UPDATE SKIP LOCKED`, skip a stale `awaiting_approval` payment whose data-model.md `payments.create_lease_expires_at` is in the future, and stamp data-model.md `payments.last_recovery_check_at` and `payments.manual_review_flagged_at` (FR-031, FR-033, FR-048).
+- [ ] T084 [US5] Implement the recovery rules in `src/payment_service/services/recovery.py`, exactly as in research.md R9: PayPal is queried outside any transaction, and outcomes are applied in a T2 that calls `lock_order_then_payment()` and then `transition()` and `raise_flag()`. The create replay takes the create lease first. Never start a capture the customer did not request (FR-030 to FR-034, FR-048).
 - [ ] T085 [US5] Implement the worker loop in `src/payment_service/worker/main.py` and `src/payment_service/worker/__main__.py`. It runs every 60 s and acts as the worker's composition root, with graceful shutdown, a daily idempotency cleanup and a correlation ID per run (FR-042).
 
 **Checkpoint**: US5 works on its own. Ambiguous payments always reach a final status or are
@@ -377,7 +393,7 @@ US6-6).
 - [ ] T087 [P] [US6] Test the audit trail in `tests/integration/test_audit_trail.py` (FR-035 to FR-037, SC-007, INV-007):
   - over a full flow, 100% of status changes have exactly one `status_change` entry, in time order;
   - non-status events (rejected webhook, idempotency conflict, flag) are recorded as `event`;
-  - UPDATE and DELETE on `audit_entries` fail.
+  - UPDATE, DELETE and TRUNCATE on `audit_entries` fail.
 
 ### Implementation for User Story 6
 
